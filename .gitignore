@@ -1,26 +1,59 @@
-# __pycache__
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
 *$py.class
 
-# Environment
+# Caches and testing
+.pytest_cache/
+.coverage
+htmlcov/
+.cache/
+
+# Environments
 .env
 .venv/
 env/
 venv/
+ENV/
 
-# Model binaries (>100MB / weights downloaded via script)
+# Model binaries & checkpoints (heavy weights downloaded or trained locally)
 models/*.onnx
+models/*.onnx.data
+models/*.pt
 models/*.joblib
 !models/.gitkeep
+!models/spoofgate_unified.onnx
 
-# Local data & logs
+# Databases & local storage (ACID SQLite WAL + Cancelable keys)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/store/*
+!data/store/.gitkeep
+.keys/
+
+# Datasets, raw video frames, crops, and evaluation benchmarks
+data/raw/
+data/processed_pad/
 data/train/
 data/test/
 data/enroll/
 data/logs/
-# Cancelable biometric secret projection keys
-.keys/
-data/store/
+data/samples/*
+!data/samples/.gitkeep
+results/
 !data/policy/
 !data/.gitkeep
+
+# Scratch and temporary scripts
+verify_hackathon_ready.py
+*.scratch.*
+*.tmp
+
+# Operating System & IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

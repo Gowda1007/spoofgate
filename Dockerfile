@@ -19,8 +19,10 @@ COPY . .
 # Download open-source YuNet and SFace models into models/ directory
 RUN python download_models.py
 
-# Create non-root user for security hardening
-RUN useradd -u 1000 -m appuser && chown -R appuser:appuser /app
+# Create non-root user and persistent directories for security hardening
+RUN mkdir -p /app/data/store /app/data/logs \
+    && useradd -u 1000 -m appuser \
+    && chown -R appuser:appuser /app
 USER appuser
 
 EXPOSE 8000

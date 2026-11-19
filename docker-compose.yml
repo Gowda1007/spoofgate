@@ -1,0 +1,15 @@
+services:
+  spoofgate:
+    build: .
+    container_name: spoofgate-kiosk
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data/store:/app/data/store
+      - ./data/logs:/app/data/logs
+    environment:
+      - OMP_NUM_THREADS=1
+      - OPENBLAS_NUM_THREADS=1
+      - ID_MATCH=0.40
+      - ID_UNSURE=0.30

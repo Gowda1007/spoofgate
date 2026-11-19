@@ -44,6 +44,30 @@ class ContextPolicyEngine:
 
         user_info = users.get(user_id)
         if not user_info:
+            try:
+                from .database import db_get_user
+                db_u = db_get_user(user_id)
+                if db_u and db_u.get("is_active"):
+                    zones_list = [z.strip() for z in db_u.get("allowed_zones", "").split(",") if z.strip()]
+                    role_str = (db_u.get("role") or "student").lower()
+                    if "faculty" in role_str or "prof" in role_str:
+                        canonical_role = "faculty"
+                    elif "admin" in role_str or "security" in role_str:
+                        canonical_role = "admin"
+                    elif "research" in role_str:
+                        canonical_role = "researcher"
+                    else:
+                        canonical_role = "student"
+                    user_info = {
+                        "role": canonical_role,
+                        "allowed_zones": zones_list,
+                        "status": "ACTIVE",
+                        "schedule": {"start": "00:00", "end": "23:59"} if canonical_role in ("faculty", "admin") else {"start": "06:00", "end": "22:00"}
+                    }
+            except Exception:
+                pass
+
+        if not user_info:
             return "DENY", "USER_NOT_FOUND_IN_POLICY", {"schedule_ok": False, "zone_ok": False}
 
         if user_info.get("status") != "ACTIVE":
@@ -90,3 +114,35 @@ class ContextPolicyEngine:
             "clock_source": clock_source,
             "next_step": "OTP"
         }
+
+    def update_user_access(self, user_id: str, role: str, allowed_zones: str):
+        """Updates or registers user permissions in campus_policy.json."""
+        self._load()
+        if "users" not in self.policy:
+            self.policy["users"] = {}
+        zones_list = [z.strip() for z in allowed_zones.split(",") if z.strip()]
+        role_str = role.lower()
+        if "faculty" in role_str or "prof" in role_str:
+            canonical_role = "faculty"
+        elif "admin" in role_str or "security" in role_str:
+            canonical_role = "admin"
+        elif "research" in role_str:
+            canonical_role = "researcher"
+        else:
+            canonical_role = "student"
+
+        if user_id in self.policy["users"]:
+            self.policy["users"][user_id]["role"] = canonical_role
+            self.policy["users"][user_id]["allowed_zones"] = zones_list
+        else:
+            self.policy["users"][user_id] = {
+                "role": canonical_role,
+                "department": "Biometric Access Control",
+                "allowed_zones": zones_list,
+                "schedule": {"start": "00:00", "end": "23:59"} if canonical_role in ("faculty", "admin") else {"start": "06:00", "end": "22:00"},
+                "status": "ACTIVE"
+            }
+        try:
+            POLICY_FILE.write_text(json.dumps(self.policy, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"[POLICY] Failed to save updated campus_policy.json: {e}")

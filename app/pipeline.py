@@ -15,7 +15,7 @@ from .features import AntiSpoof, burst_features
 from .identity import Embedder, IdentityStore
 from .liveness import LivenessModel
 from .decision_engine import DecisionEngine
-from .aws_service import AWSRekognitionService
+from .database import db_log_event
 
 
 class ModelMissing(RuntimeError):
@@ -32,7 +32,14 @@ def sigmoid(x):
 
 def decode_frame(s):
     raw = base64.b64decode(s.split(",")[-1])
-    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    try:
+        from PIL import Image, ImageOps
+        import io
+        pil_img = Image.open(io.BytesIO(raw))
+        pil_img = ImageOps.exif_transpose(pil_img)
+        img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    except Exception:
+        img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError("could not decode image")
     return prep_frame(img)
@@ -43,15 +50,18 @@ class Gate:
         self.det = FaceDetector()
         self.emb = Embedder()
         self.store = IdentityStore()
-        self.live = LivenessModel()
         self.decision_engine = DecisionEngine()
-        self.aws = AWSRekognitionService()
         self.anti = None
-        if config.ANTISPOOF_PATH.exists():
-            try:
-                self.anti = AntiSpoof(config.ANTISPOOF_PATH)
-            except Exception as e:  # noqa
-                print("anti-spoof ONNX failed to load, continuing without it:", e)
+        try:
+            self.anti = AntiSpoof(config.ANTISPOOF_PATH, config.MINIFASNET_2_7X_PATH, config.MINIFASNET_4_0X_PATH)
+            if not getattr(self.anti, "ready", False):
+                self.anti = None
+        except Exception as e:
+            import traceback
+            print(f"[ERROR] MiniFASNet ONNX failed to initialize: {e}")
+            traceback.print_exc()
+            self.anti = None
+        self.live = LivenessModel(antispoof=self.anti)
         self.sessions = {}
         self.fails = defaultdict(list)
         self.locked = {}
@@ -61,18 +71,22 @@ class Gate:
     # ---------------------------------------------------------------- status
     def status(self, include_sensitive: bool = False):
         self.store.reload()
+        is_loaded = self.anti is not None and getattr(self.anti, "ready", False)
         base = {
             "status": "healthy",
             "detector": self.det.name,
             "identity_model": self.emb.ready,
-            "antispoof_onnx": self.anti is not None,
-            "liveness_trained": self.live.trained,
-            "aws_rekognition_available": self.aws.available,
-            "verification_mode": config.VERIFICATION_MODE,
-            "cost_prefilter_active": config.ENABLE_LOCAL_PREFILTER,
+            "antispoof_onnx": is_loaded,
+            "liveness_trained": is_loaded,
+            "liveness_classifier": "ready (Dual-Scale MiniFASNetV2-SE)" if is_loaded else "not loaded",
+            "MiniFASNet ONNX": "loaded" if is_loaded else "not loaded",
+            "Liveness classifier": "ready (Dual-Scale MiniFASNetV2-SE)" if is_loaded else "not loaded",
+            "inference_mode": "pure_local_onnx",
             "t_deny": self.live.t_deny,
             "t_allow": self.live.t_allow,
-            "id_match": config.ID_MATCH
+            "id_match": config.ID_MATCH,
+            "ram_cached_users": self.store.recent_cache.count(),
+            "recent_logins": self.store.recent_cache.get_recent()
         }
         if include_sensitive:
             base["enrolled_users"] = sorted(self.store.tpl)
@@ -109,6 +123,11 @@ class Gate:
         gfaces = [p[1] for p, _ in good]
         res["feats"] = burst_features(gframes, gfaces, self.anti)
         res["p_live"] = self.live.score(res["feats"])
+        res["liveness_breakdown"] = {
+            "score_2_7x": round(float(res["feats"].get("score_2_7x", res["p_live"])), 4),
+            "score_4_0x": round(float(res["feats"].get("score_4_0x", res["p_live"])), 4),
+            "fused": round(float(res["p_live"]), 4)
+        }
         t["liveness"] = ms(t1)
 
         if need_identity:
@@ -123,33 +142,38 @@ class Gate:
         return res
 
     # --------------------------------------------------------------- enroll
-    def enroll_images(self, user_id, images):
+    def enroll_images(self, user_id, images, name="", role="Employee", allowed_zones="campus_gate,lab_cse,server_room", verify_liveness=False):
         if not self.emb.ready:
             raise ModelMissing("SFace model missing: run `python download_models.py`")
         cands = []
+        rejected_reasons = []
         for img in images:
             fc = self.det.detect(img)
             if fc is None:
+                rejected_reasons.append("no face found in frame")
                 continue
             q = quality(img, fc)
             if not q["ok"]:
+                rejected_reasons.append(f"quality: {', '.join(q.get('reasons', []))}")
                 continue
-            # Security Rule: Verify Liveness during enrollment (no enrolling printed photos or screens!)
-            if self.live.trained:
+            # Security Rule: Verify Liveness during live walk-up burst enrollment (optional for static admin photo imports)
+            if verify_liveness and self.live.trained and len(images) > 1:
                 feats = burst_features([img], [fc], self.anti)
                 p_live = self.live.score(feats)
                 if p_live < self.live.t_deny:
+                    rejected_reasons.append(f"liveness score too low ({p_live:.2f} < {self.live.t_deny:.2f})")
                     continue  # Reject spoofed enrollment frames
             cands.append((q["sharpness"], img, fc))
         if not cands:
-            raise ValueError("no usable live face found for enrollment (check lighting, or spoof attempt rejected)")
+            details = "; ".join(rejected_reasons[:3]) if rejected_reasons else "check camera position and lighting"
+            raise ValueError(f"No usable live face found for enrollment ({details})")
         cands.sort(key=lambda c: -c[0])
         embs = [self.emb.embed(img, fc) for _, img, fc in cands[:8]]
-        self.store.enroll(user_id, embs)
+        self.store.enroll(user_id, embs, name=name, role=role, allowed_zones=allowed_zones)
         return len(embs)
 
-    def enroll(self, user_id, frames_b64):
-        return self.enroll_images(user_id, [decode_frame(s) for s in frames_b64])
+    def enroll(self, user_id, frames_b64, name="", role="Employee", allowed_zones="campus_gate,lab_cse,server_room", verify_liveness=False):
+        return self.enroll_images(user_id, [decode_frame(s) for s in frames_b64], name=name, role=role, allowed_zones=allowed_zones, verify_liveness=verify_liveness)
 
     # --------------------------------------------------------------- verify
     def _resp(self, decision, reason, conf, next_step=None, p_live=None, ident=None, **extra):
@@ -180,6 +204,7 @@ class Gate:
             sess["attempts"] += 1
         timings = {"decode": decode_ms}
         p_live, sim, uid = None, None, None
+        a = {}
 
         if self._locked(device_id):
             r = self._resp("DENY", "LOCKED_OUT", 0.99)
@@ -194,16 +219,40 @@ class Gate:
                                    reasons=a["reasons"], quality=a.get("quality"))
             else:
                 p_live = a["p_live"]
-                uid, sim = self.store.identify(a["emb"], claimed_id)
+                (uid, sim), margin_info = self.store.identify_detailed(a["emb"], claimed_id)
+                is_claimed = margin_info.get("is_claimed", False)
+                margin = margin_info.get("margin", 1.0)
+
+                if is_claimed:
+                    is_matched = bool(uid and sim >= config.ID_MATCH)
+                    match_type = "1:1_MATCH" if is_matched else "1:1_MISMATCH"
+                else:
+                    # 1:N open-set identification requires BOTH exceeding similarity threshold AND margin over runner-up
+                    is_matched = bool(uid and sim >= config.ID_MATCH and margin >= config.ID_MARGIN)
+                    match_type = "1:N_MATCH" if is_matched else ("1:N_AMBIGUOUS" if (uid and sim >= config.ID_MATCH) else "1:N_NO_MATCH")
+
                 id_score = sigmoid((sim - config.ID_MATCH) * 12) if uid else 0.0
-                ident = {"matched": bool(uid and sim >= config.ID_MATCH), "user_id": uid,
-                         "similarity": round(sim, 3)}
+                ident = {
+                    "matched": is_matched,
+                    "user_id": uid if is_matched else (uid if is_claimed else None),
+                    "similarity": round(sim, 3) if sim is not None else None,
+                    "margin": round(margin, 3) if margin is not None else None,
+                    "match_type": match_type,
+                    "top2": margin_info.get("top2"),
+                    "top2_sim": round(margin_info.get("top2_sim", 0.0), 3) if margin_info.get("top2_sim") is not None else None,
+                }
                 if p_live < self.live.t_deny:
                     r = self._resp("DENY", "SPOOF_DETECTED", 1 - p_live, p_live=p_live, ident=ident)
                 elif p_live >= self.live.t_allow:
                     if ident["matched"]:
                         r = self._resp("ALLOW", "LIVE_MATCH", min(p_live, id_score), p_live=p_live, ident=ident)
-                    elif uid is None or sim < config.ID_UNSURE:
+                        try:
+                            self.store.recent_cache.record_login(uid)
+                        except Exception:
+                            pass
+                    elif not ident["matched"] and not is_claimed and match_type == "1:N_AMBIGUOUS":
+                        r = self._resp("DENY", "AMBIGUOUS_IDENTITY", 1 - id_score, p_live=p_live, ident=ident)
+                    elif uid is None or sim < config.ID_UNSURE or not ident["matched"]:
                         r = self._resp("DENY", "NO_MATCH", 1 - id_score, p_live=p_live, ident=ident)
                     else:
                         sess["state"] = "AWAITING_STEP_UP"
@@ -212,12 +261,15 @@ class Gate:
                         sess["similarity"] = sim
                         r = self._otp_response(sess, sid, p_live, ident, id_score)
                 else:
-                    sess["state"] = "AWAITING_STEP_UP"
-                    sess["created_at"] = time.time()
-                    sess["user_id"] = uid
-                    sess["similarity"] = sim
-                    r = self._resp("REQUEST_VERIFICATION", "LOW_CONFIDENCE", min(p_live, id_score), "ACTION",
-                                   p_live=p_live, ident=ident)
+                    if not ident["matched"]:
+                        r = self._resp("DENY", "NO_MATCH", 1 - id_score, p_live=p_live, ident=ident)
+                    else:
+                        sess["state"] = "AWAITING_STEP_UP"
+                        sess["created_at"] = time.time()
+                        sess["user_id"] = uid
+                        sess["similarity"] = sim
+                        r = self._resp("REQUEST_VERIFICATION", "LOW_CONFIDENCE", min(p_live, id_score), "ACTION",
+                                       p_live=p_live, ident=ident)
                 r["quality"] = a.get("quality")
             if r["decision"] == "DENY" and r["reason_code"] in ("SPOOF_DETECTED", "NO_MATCH"):
                 self._fail(device_id)
@@ -225,6 +277,8 @@ class Gate:
         timings["total_server"] = round(ms(t_start) + decode_ms, 1)
         r.update(session_id=sid, scenario_label=scenario_label, timings_ms=timings,
                  model={"detector": self.det.name, "liveness_trained": self.live.trained})
+        if "liveness_breakdown" in a:
+            r["liveness_breakdown"] = a["liveness_breakdown"]
         if log:
             self._log({"ts": time.time(), "device": device_id, "session_id": sid,
                        "scenario_label": scenario_label, "decision": r["decision"],
@@ -290,7 +344,8 @@ class Gate:
             if not a["ok"]:
                 r = self._resp("REQUEST_VERIFICATION", "LOW_QUALITY", 0.0, "ACTION", reasons=a["reasons"])
             else:
-                uid, sim = self.store.identify(a["emb"], sess.get("claimed_id"))
+                target_uid = sess.get("claimed_id") or sess.get("user_id")
+                uid, sim = self.store.identify(a["emb"], target_uid)
                 action_ok = a["yaw_range"] >= 0.25 or a["shift"] >= 0.15
                 mid = (self.live.t_deny + self.live.t_allow) / 2
                 ident = {"matched": bool(uid and sim >= config.ID_MATCH), "user_id": uid,
@@ -314,8 +369,15 @@ class Gate:
         s = self.sessions.get(session_id)
         return s.get("otp") if s else None
 
+    def reset_lockouts(self):
+        with self.lock:
+            self.locked.clear()
+            self.fails.clear()
+
     # ------------------------------------------------------------- lockout
     def _locked(self, dev):
+        if not dev:
+            return False
         return self.locked.get(dev, 0) > time.time()
 
     def _fail(self, dev):
@@ -328,5 +390,12 @@ class Gate:
 
     def _log(self, rec):
         with self.lock:
-            with open(config.LOG_FILE, "a") as f:
-                f.write(json.dumps(rec) + "\n")
+            try:
+                db_log_event(rec)
+            except Exception as e:
+                print(f"[DB] Audit log error: {e}")
+            try:
+                with open(config.LOG_FILE, "a") as f:
+                    f.write(json.dumps(rec) + "\n")
+            except Exception:
+                pass

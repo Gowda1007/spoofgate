@@ -1,16 +1,15 @@
-# 🚀 AWS Sandbox Deployment Runbook for Teammate 1 (Role A)
+# 🚀 Server / Cloud VM Deployment Runbook
 
-> **Target:** AWS Sandbox (t3.medium / t3.large or c6i.large EC2 Instance, Ubuntu 22.04 / 24.04 LTS)  
-> **Pre-requisites:** Access code provided at `tinyurl.com/hid-hackathon`
+> **Target:** Any Linux Server / Cloud VM (e.g., Ubuntu 22.04 / 24.04 LTS, 2 vCPU, 4GB RAM)
+> **Inference Engine:** 100% Local ONNX Runtime (`CPUExecutionProvider`) — Zero Cloud API dependencies, zero external network calls.
 
 ---
 
-## 📋 Option 1: Automated 2-Minute Setup on EC2 (Recommended)
+## 📋 Option 1: Automated Setup (Recommended)
 
-When launching the EC2 instance in the AWS Console, paste this into the **User Data** field, or SSH in and run:
+SSH into your server and run:
 
 ```bash
-#!/bin/bash
 # 1. Update system & install dependencies
 sudo apt-get update -y
 sudo apt-get install -y python3-pip python3-venv git libgl1 libglib2.0-0 curl
@@ -35,35 +34,24 @@ echo "SpoofGate running successfully on port 8000!"
 
 ---
 
-## 🐳 Option 2: Docker Deployment
-
-If Docker is available on the sandbox EC2:
+## 🐳 Option 2: Hardened Docker Deployment
 
 ```bash
 git clone https://github.com/Gowda1007/spoofgate.git
 cd spoofgate
 docker build -t spoofgate-backend .
-docker run -d -p 8000:8000 --name spoofgate spoofgate-backend
+docker run -d -p 8000:8000 --restart always --name spoofgate spoofgate-backend
 ```
 
 ---
 
-## 🔒 Security & Cost-Optimization Hardening
+## 🔒 Production Security Hardening
 
-### 1. IAM Instance Profile (No hardcoded credentials)
-Attach an IAM Role to your EC2 instance with the following permissions instead of storing static access keys:
-- `rekognition:CreateFaceLivenessSession`
-- `rekognition:GetFaceLivenessSessionResults`
-- `rekognition:CompareFaces`
+### 1. Zero External API Keys / Cloud Dependencies
+SpoofGate executes 100% locally on-device. No cloud credentials, secret keys, or external roles are needed. All face detection, cancelable biometric embeddings, and presentation attack detection (PAD) run via ONNX Runtime on CPU.
 
-### 2. Built-in Cost Optimization
-SpoofGate includes an edge pre-filter gate (`ENABLE_LOCAL_PREFILTER=1`).
-- **Cost Savings:** AWS Face Liveness costs ~$0.015 - $0.020 per session.
-- Low-quality frames, missing faces, multi-face frames, and static 2D planar photos are rejected locally on the CPU at **$0.00 cost** before making any AWS API calls.
-- `CompareFaces` ($0.001) is strictly guarded behind a **Liveness-First hard gate** and is never called if liveness fails.
-
-### 3. Production HTTPS Reverse Proxy (Nginx)
-Do NOT expose port 8000 directly to `0.0.0.0/0` in production. Run behind an Nginx reverse proxy with HTTPS (Let's Encrypt / AWS Certificate Manager):
+### 2. HTTPS Reverse Proxy (Nginx)
+Web browsers strictly require HTTPS to stream webcams. Run behind an Nginx reverse proxy with SSL:
 ```nginx
 server {
     listen 443 ssl http2;

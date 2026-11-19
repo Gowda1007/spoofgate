@@ -7,16 +7,20 @@ try:
 except Exception:
     pass
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models"
 DATA_DIR = ROOT / "data"
 LOG_FILE = DATA_DIR / "logs" / "attempts.jsonl"
 STORE_DIR = DATA_DIR / "store"
 
+UNIFIED_MODEL_PATH = MODEL_DIR / "spoofgate_unified.onnx"
 YUNET_PATH = MODEL_DIR / "face_detection_yunet_2023mar.onnx"
 SFACE_PATH = MODEL_DIR / "face_recognition_sface_2021dec.onnx"
-ANTISPOOF_PATH = MODEL_DIR / "antispoof.onnx"      # optional MiniFASNet-style ONNX
-LIVENESS_PATH = MODEL_DIR / "liveness_clf.joblib"  # written by: python tools.py train
+SPOOFGATE_SOTA_PATH = MODEL_DIR / "spoofgate_sota.onnx"
+MINIFASNET_2_7X_PATH = MODEL_DIR / "minifasnet_2_7x.onnx"
+MINIFASNET_4_0X_PATH = MODEL_DIR / "minifasnet_4_0x.onnx"
+ANTISPOOF_PATH = MODEL_DIR / "antispoof.onnx"      # Dual-scale MiniFASNetV2-SE ONNX
+LIVENESS_PATH = MODEL_DIR / "liveness_clf.joblib"
 
 
 def _f(name, default):
@@ -41,8 +45,9 @@ T_DENY = os.getenv("T_DENY")
 T_ALLOW = os.getenv("T_ALLOW")
 T_DENY_DEFAULT = 0.30
 T_ALLOW_DEFAULT = 0.70
-ID_MATCH = _f("ID_MATCH", 0.363)   # SFace cosine threshold from the OpenCV docs; tune on your data
-ID_UNSURE = _f("ID_UNSURE", 0.25)
+ID_MATCH = _f("ID_MATCH", 0.48)   # SFace cosine threshold for genuine match
+ID_MARGIN = _f("ID_MARGIN", 0.08) # SFace top-1 vs top-2 discrimination margin for open-set 1:N
+ID_UNSURE = _f("ID_UNSURE", 0.35)
 
 # abuse protection
 LOCK_FAILS = _i("LOCK_FAILS", 5)
@@ -53,7 +58,7 @@ MAX_RETRIES = _i("MAX_RETRIES", 3)
 # Security & Keys
 KEYS_DIR = Path(os.getenv("KEYS_DIR", str(ROOT.parent / ".keys")))
 KEYS_DIR.mkdir(parents=True, exist_ok=True)
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "hid-demo-secret-token-2026")
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "hid-2026")
 DEMO_MODE = os.getenv("DEMO_MODE", "1") == "1"
 
 # CORS Configuration (Restricted in production; override via CORS_ORIGINS)
@@ -62,18 +67,13 @@ CORS_ORIGINS = [o.strip() for o in _cors_env.split(",") if o.strip()]
 if DEMO_MODE and "*" not in CORS_ORIGINS:
     CORS_ORIGINS.append("*")
 
-# Hybrid & AWS Rekognition Configuration
-VERIFICATION_MODE = os.getenv("VERIFICATION_MODE", "hybrid")  # "hybrid" | "local" | "aws_strict"
-ENABLE_LOCAL_PREFILTER = os.getenv("ENABLE_LOCAL_PREFILTER", "1") == "1"  # Cost-Optimization Filter
-AWS_REGION = os.getenv("AWS_REGION", "ap-south-1")  # Mumbai default
-AWS_LIVENESS_THRESHOLD = _f("AWS_LIVENESS_THRESHOLD", 80.0)
-AWS_FACE_MATCH_THRESHOLD = _f("AWS_FACE_MATCH_THRESHOLD", 95.0)
-
 # Request Limits
 MAX_FRAMES_PER_REQUEST = _i("MAX_FRAMES_PER_REQUEST", 10)
 MAX_FRAME_BYTES = _i("MAX_FRAME_BYTES", 2_000_000)  # 2MB max per frame
 
-# optional anti-spoof ONNX details (these differ between ports; check yours)
-ANTISPOOF_SCALE = _f("ANTISPOOF_SCALE", 2.7)
-ANTISPOOF_NORM = os.getenv("ANTISPOOF_NORM", "raw")   # raw = 0..255, unit = 0..1
-ANTISPOOF_REAL_INDEX = _i("ANTISPOOF_REAL_INDEX", 1)
+# Local ONNX Anti-Spoof (PAD) Configuration
+ANTISPOOF_SCALE = _f("ANTISPOOF_SCALE", 2.7)  # Primary scale factor (2.7x captures skin pores & moire)
+ANTISPOOF_SCALE_SECONDARY = _f("ANTISPOOF_SCALE_SECONDARY", 4.0)  # Secondary scale factor (4.0x captures bezels & paper edges)
+ANTISPOOF_NORM = os.getenv("ANTISPOOF_NORM", "standard")   # "standard" (ImageNet), "unit" (0..1), "minifasnet"
+ANTISPOOF_COLOR = os.getenv("ANTISPOOF_COLOR", "rgb")  # "rgb" (default) or "bgr"
+ANTISPOOF_REAL_INDEX = _i("ANTISPOOF_REAL_INDEX", 1)   # Class index for genuine live (1 = Live, 0 = Spoof)

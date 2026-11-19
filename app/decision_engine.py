@@ -1,9 +1,9 @@
 """Centralized Risk-Based Decision Engine for SpoofGate.
 
-Enforces hard security gates:
+Enforces hard security gates (100% Local Inference):
   1. Quality Gate (reject zero faces, multiple faces, blur, extremes)
-  2. Presentation Attack / Liveness Gate (AWS Rekognition Face Liveness / Local Hybrid)
-  3. Biometric Identity Matching Gate (AWS CompareFaces / Local SFace cancelable template)
+  2. Presentation Attack / Liveness Gate (Local ONNX PAD Model / Parallax / Multi-Fourier Features)
+  3. Biometric Identity Matching Gate (Local SFace cancelable orthogonal template Q_k)
   4. Context-Aware Policy Gate (Campus access schedules, zones, account status)
   5. State-Preserving Step-Up Authorization (OTP/Action cannot bypass biometric identity)
 """
@@ -23,11 +23,11 @@ class DecisionEngine:
         quality_reasons: list,
         liveness_score: Optional[float],
         liveness_pass: bool,
-        liveness_provider: str,
-        identity_match: bool,
-        user_id: Optional[str],
-        similarity: Optional[float],
-        id_score: float,
+        liveness_provider: str = "local_onnx",
+        identity_match: bool = False,
+        user_id: Optional[str] = None,
+        similarity: Optional[float] = None,
+        id_score: float = 0.0,
         zone: str = "campus_gate",
         time_str: Optional[str] = None,
         is_step_up: bool = False,

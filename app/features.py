@@ -102,38 +102,219 @@ def frame_features(img, face):
 
 
 class AntiSpoof:
-    """Optional: any MiniFASNet-style ONNX (e.g. from Silent-Face-Anti-Spoofing ports).
-    Port details differ (input size, scaling, class order), so the trained classifier consumes the raw
-    score as one feature and calibrates it. Verify on one real face and one print before trusting it."""
+    """Local Presentation Attack Detection (PAD) model running via ONNX Runtime (CPUExecutionProvider).
+    Supports Dual-Scale MiniFASNetV2-SE inference (2.7x and 4.0x crop extraction and probability fusion),
+    standard ImageNet normalization, and local CPU execution."""
 
-    def __init__(self, path):
+    def __init__(self, path=None, path_2_7=None, path_4_0=None):
         import onnxruntime as ort
-        self.sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-        inp = self.sess.get_inputs()[0]
-        shp = list(inp.shape)
-        self.name = inp.name
-        self.nhwc = len(shp) == 4 and shp[-1] == 3
-        hw = shp[1:3] if self.nhwc else shp[2:4]
-        self.H = hw[0] if isinstance(hw[0], int) else 80
-        self.W = hw[1] if isinstance(hw[1], int) else 80
+        import traceback
+        from pathlib import Path
 
-    def real_prob(self, img, face):
+        self.sess_unified = None
+        self.sess_sota = None
+        self.sess_2_7 = None
+        self.sess_4_0 = None
+        self.sess_fallback = None
+        self.ready = False
+        self.last_scores = {"score_2_7x": 0.0, "score_4_0x": 0.0, "fused": 0.0}
+
+        p_unified = getattr(config, "UNIFIED_MODEL_PATH", config.MODEL_DIR / "spoofgate_unified.onnx")
+        p_sota = getattr(config, "SPOOFGATE_SOTA_PATH", config.MODEL_DIR / "spoofgate_sota.onnx")
+        p_2_7 = Path(path_2_7) if path_2_7 else config.MINIFASNET_2_7X_PATH
+        p_4_0 = Path(path_4_0) if path_4_0 else config.MINIFASNET_4_0X_PATH
+        p_fall = Path(path) if path else config.ANTISPOOF_PATH
+
+        # 0. Try loading Unified SpoofGate Multi-Task Model (Fastest CPU single model)
+        if p_unified.exists():
+            try:
+                self.sess_unified = ort.InferenceSession(str(p_unified), providers=["CPUExecutionProvider"])
+                print(f"[PAD] SpoofGate-Unified ONNX session loaded: {p_unified.name}")
+            except Exception as e:
+                print(f"[WARN] Failed to load SpoofGate-Unified ONNX: {e}")
+
+        # 1. Try loading unified SpoofGate-SOTA distillation model
+        if p_sota.exists():
+            try:
+                self.sess_sota = ort.InferenceSession(str(p_sota), providers=["CPUExecutionProvider"])
+                print(f"[PAD] SpoofGate-SOTA Distilled ONNX session loaded: {p_sota.name}")
+            except Exception as e:
+                print(f"[WARN] Failed to load SpoofGate-SOTA ONNX: {e}")
+
+        # 1. Try loading dedicated 2.7x scale session
+        if p_2_7.exists():
+            try:
+                self.sess_2_7 = ort.InferenceSession(str(p_2_7), providers=["CPUExecutionProvider"])
+                print(f"[PAD] MiniFASNet 2.7x ONNX session loaded: {p_2_7.name}")
+            except Exception as e:
+                print(f"[ERROR] Failed to load MiniFASNet 2.7x ONNX from {p_2_7}: {e}")
+                traceback.print_exc()
+
+        # 2. Try loading dedicated 4.0x scale session
+        if p_4_0.exists():
+            try:
+                self.sess_4_0 = ort.InferenceSession(str(p_4_0), providers=["CPUExecutionProvider"])
+                print(f"[PAD] MiniFASNet 4.0x ONNX session loaded: {p_4_0.name}")
+            except Exception as e:
+                print(f"[ERROR] Failed to load MiniFASNet 4.0x ONNX from {p_4_0}: {e}")
+                traceback.print_exc()
+
+        # 3. Fallback to general antispoof.onnx
+        if self.sess_2_7 is None and self.sess_4_0 is None and p_fall.exists():
+            try:
+                self.sess_fallback = ort.InferenceSession(str(p_fall), providers=["CPUExecutionProvider"])
+                print(f"[PAD] MiniFASNet Fallback ONNX session loaded: {p_fall.name}")
+            except Exception as e:
+                print(f"[ERROR] Failed to load MiniFASNet Fallback ONNX from {p_fall}: {e}")
+                traceback.print_exc()
+
+        active_sess = self.sess_unified or self.sess_sota or self.sess_2_7 or self.sess_fallback
+        if active_sess is not None:
+            inp = active_sess.get_inputs()[0]
+            shp = list(inp.shape)
+            self.name = inp.name
+            self.nhwc = len(shp) == 4 and shp[-1] in (3, 6)
+            hw = shp[1:3] if self.nhwc else shp[2:4]
+            self.H = hw[0] if isinstance(hw[0], int) and hw[0] > 0 else 80
+            self.W = hw[1] if isinstance(hw[1], int) and hw[1] > 0 else 80
+            self.ready = True
+        else:
+            print("[WARN] No MiniFASNet ONNX sessions could be initialized.")
+
+    def _extract_crop(self, img: np.ndarray, face, scale: float, target_hw=(80, 80)) -> np.ndarray:
         x, y, w, h = face.box
-        side = max(w, h) * config.ANTISPOOF_SCALE
-        cx, cy = x + w / 2, y + h / 2
-        x0, y0, x1, y1 = int(cx - side / 2), int(cy - side / 2), int(cx + side / 2), int(cy + side / 2)
+        side = max(w, h) * scale
+        cx, cy = x + w / 2.0, y + h / 2.0
+        x0, y0 = int(cx - side / 2.0), int(cy - side / 2.0)
+        x1, y1 = int(cx + side / 2.0), int(cy + side / 2.0)
         pad = max(0, -x0, -y0, x1 - img.shape[1], y1 - img.shape[0])
         if pad > 0:
             img = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
             x0, y0, x1, y1 = x0 + pad, y0 + pad, x1 + pad, y1 + pad
-        crop = cv2.resize(img[y0:y1, x0:x1], (self.W, self.H)).astype(np.float32)
+        crop = cv2.resize(img[y0:y1, x0:x1], (target_hw[1], target_hw[0]), interpolation=cv2.INTER_AREA)
+
+        # Channel ordering: Convert BGR to RGB if configured
+        if config.ANTISPOOF_COLOR.lower() == "rgb":
+            crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        crop = crop.astype(np.float32)
+
+        # Normalization
         if config.ANTISPOOF_NORM == "unit":
             crop /= 255.0
-        arr = crop[None] if self.nhwc else crop.transpose(2, 0, 1)[None]
-        out = self.sess.run(None, {self.name: arr})[0][0]
-        e = np.exp(out - out.max())
-        p = e / e.sum()
-        return float(p[min(config.ANTISPOOF_REAL_INDEX, len(p) - 1)])
+        elif config.ANTISPOOF_NORM in ("standard", "imagenet"):
+            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+            crop = (crop / 255.0 - mean) / std
+        elif config.ANTISPOOF_NORM == "minifasnet":
+            crop = (crop - 127.5) / 128.0
+
+        return crop
+
+    def _run_crop(self, sess, crop_tensor: np.ndarray) -> float:
+        inp = sess.get_inputs()[0]
+        shp = inp.shape
+        is_nhwc = len(shp) == 4 and shp[-1] in (3, 6)
+        arr = crop_tensor[None] if is_nhwc else crop_tensor.transpose(2, 0, 1)[None]
+        out = sess.run(None, {inp.name: arr})[0]
+        flat = out.flatten()
+        if len(flat) == 1:
+            p_spoof = float(1.0 / (1.0 + np.exp(-flat[0])))
+            return float(1.0 - p_spoof if config.ANTISPOOF_REAL_INDEX == 0 else p_spoof)
+        else:
+            e = np.exp(flat - flat.max())
+            p = e / (e.sum() + 1e-9)
+            idx = min(config.ANTISPOOF_REAL_INDEX, len(p) - 1)
+            return float(p[idx])
+
+    def real_prob(self, img, face) -> float:
+        if not self.ready:
+            return 0.0
+        try:
+            # 0. Primary Unified Multi-Task Model (2ms single forward pass on CPU)
+            if self.sess_unified is not None:
+                face_chip = crop_box(img, face.box, 0.15)
+                if face_chip is not None and face_chip.size > 0:
+                    fc_rgb = cv2.cvtColor(face_chip, cv2.COLOR_BGR2RGB)
+                    res = cv2.resize(fc_rgb, (112, 112), interpolation=cv2.INTER_AREA)
+                    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+                    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+                    norm = ((res.astype(np.float32) / 255.0) - mean) / std
+                    tensor = norm.transpose(2, 0, 1)[None, ...].astype(np.float32)
+                    out = self.sess_unified.run(None, {"input_face": tensor})
+                    liveness = out[0].flatten()
+                    e = np.exp(liveness - liveness.max())
+                    probs = e / (e.sum() + 1e-9)
+                    p_live = float(probs[1])  # Index 1 = LIVE
+                    self.last_scores = {
+                        "score_2_7x": round(float(p_live), 4),
+                        "score_4_0x": round(float(p_live), 4),
+                        "score_sota": round(float(p_live), 4),
+                        "fused": round(float(p_live), 4)
+                    }
+                    return p_live
+
+            crop_2_7 = self._extract_crop(img, face, scale=config.ANTISPOOF_SCALE)
+            crop_4_0 = self._extract_crop(img, face, scale=config.ANTISPOOF_SCALE_SECONDARY)
+
+            # 1. Primary High-Resolution 2.7x Scale (captures micro-textures & pores)
+            p_2_7 = 0.5
+            if self.sess_2_7 is not None:
+                p_2_7 = self._run_crop(self.sess_2_7, crop_2_7)
+            elif self.sess_fallback is not None:
+                p_2_7 = self._run_crop(self.sess_fallback, crop_2_7)
+
+            # 2. Auxiliary 4.0x Scale Context
+            p_4_0 = 0.5
+            if self.sess_4_0 is not None:
+                p_4_0 = self._run_crop(self.sess_4_0, crop_4_0)
+            elif self.sess_fallback is not None:
+                p_4_0 = self._run_crop(self.sess_fallback, crop_4_0)
+
+            # 3. Optional SOTA Distillation Network (evaluated on tight & full face chips)
+            p_sota = None
+            if self.sess_sota is not None:
+                try:
+                    face_chip = crop_box(img, face.box)
+                    if face_chip is not None and face_chip.size > 0:
+                        fc_rgb = cv2.cvtColor(face_chip, cv2.COLOR_BGR2RGB)
+                        hc, wc = fc_rgb.shape[:2]
+                        pad_y, pad_x = max(1, int(hc * 0.12)), max(1, int(wc * 0.12))
+                        c1 = cv2.resize(fc_rgb[pad_y:hc - pad_y, pad_x:wc - pad_x], (80, 80))
+                        c2 = cv2.resize(fc_rgb, (80, 80))
+                        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+                        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+                        n1 = ((c1.astype(np.float32) / 255.0) - mean) / std
+                        n2 = ((c2.astype(np.float32) / 255.0) - mean) / std
+                        stacked = np.concatenate([n1, n2], axis=-1).transpose(2, 0, 1)[None, ...].astype(np.float32)
+                        out = self.sess_sota.run(None, {self.sess_sota.get_inputs()[0].name: stacked})[0].flatten()
+                        e = np.exp(out - out.max())
+                        p_sota = float((e / (e.sum() + 1e-9))[1])
+                except Exception as ex:
+                    print(f"[WARN] SOTA inference pass error: {ex}")
+
+            # Intelligent Multi-Modal Fusion
+            if p_sota is not None and self.sess_2_7 is not None:
+                fused = float(0.65 * p_2_7 + 0.35 * p_sota)
+            elif self.sess_2_7 is not None and self.sess_4_0 is not None:
+                if p_2_7 >= 0.70:
+                    fused = float(0.88 * p_2_7 + 0.12 * p_4_0)
+                else:
+                    fused = float(0.60 * p_2_7 + 0.40 * p_4_0)
+            else:
+                fused = float(p_2_7)
+
+            self.last_scores = {
+                "score_2_7x": round(float(p_2_7), 4),
+                "score_4_0x": round(float(p_4_0), 4),
+                "score_sota": round(float(p_sota), 4) if p_sota is not None else None,
+                "fused": round(float(fused), 4)
+            }
+            return fused
+        except Exception as e:
+            print(f"[ERROR] MiniFASNet inference exception: {e}")
+            import traceback
+            traceback.print_exc()
+            return 0.0
 
 
 def check_3d_parallax_residual(faces) -> float:
@@ -187,12 +368,27 @@ def burst_features(frames, faces, antispoof=None):
 
     out["planar_parallax_err"] = check_3d_parallax_residual(faces)
 
-    # Static photo check (near zero motion across the entire burst)
-    out["is_frozen_static"] = float(out.get("t_diff_mean", 0.0) < 0.003)
+    # Distinguish between synthetic upload bursts (exact frame replicas) and live camera screen/photo freezes
+    is_exact_replica = (len(smalls) > 1 and out.get("t_diff_mean", 0.0) == 0.0 and out.get("t_diff_std", 0.0) == 0.0)
+    out["is_synthetic_burst"] = float(is_exact_replica)
+    out["is_frozen_static"] = float(len(smalls) > 1 and (0.0 < out.get("t_diff_mean", 0.0) < 0.003) and not is_exact_replica)
 
-    if antispoof is not None:
-        probs = [antispoof.real_prob(img, fc) for img, fc in zip(frames, faces)]
-        out["antispoof_mean"], out["antispoof_min"] = float(np.mean(probs)), float(np.min(probs))
+    if antispoof is not None and getattr(antispoof, "ready", False):
+        # Fast Adaptive Keyframe PAD: evaluate MiniFASNet ONNX on top 2 keyframes (sharpest + anchor)
+        # Drops redundant neural forward passes from 18 to 6 per request while preserving micro-texture PAD accuracy
+        if len(frames) > 2:
+            sharpnesses = [float(cv2.Laplacian(cv2.cvtColor(crop_box(im, fc.box), cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()) for im, fc in zip(frames, faces)]
+            best_idx = int(np.argmax(sharpnesses))
+            other_idx = 0 if best_idx != 0 else len(frames) - 1
+            eval_indices = [best_idx, other_idx]
+        else:
+            eval_indices = list(range(len(frames)))
+
+        probs = [antispoof.real_prob(frames[i], faces[i]) for i in eval_indices]
+        out["antispoof_mean"] = float(np.mean(probs))
+        out["antispoof_min"] = float(np.min(probs))
+        out["score_2_7x"] = float(antispoof.last_scores.get("score_2_7x", out["antispoof_mean"]))
+        out["score_4_0x"] = float(antispoof.last_scores.get("score_4_0x", out["antispoof_mean"]))
 
     # TASK 6: High-Glare Auto-Compensation (> 210 EV / outdoor sunlight washout)
     face_brightness = [cv2.cvtColor(crop_box(img, fc.box), cv2.COLOR_BGR2GRAY).mean() for img, fc in zip(frames, faces)]

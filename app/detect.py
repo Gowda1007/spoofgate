@@ -58,7 +58,7 @@ class FaceDetector:
         self.yunet = None
         if config.YUNET_PATH.exists():
             try:
-                self.yunet = cv2.FaceDetectorYN.create(str(config.YUNET_PATH), "", (320, 320), 0.7, 0.3, 5000)
+                self.yunet = cv2.FaceDetectorYN.create(str(config.YUNET_PATH), "", (320, 320), 0.60, 0.3, 5000)
             except Exception as e:  # noqa
                 print("YuNet failed to load, falling back to Haar:", e)
         self.haar = None
@@ -77,10 +77,24 @@ class FaceDetector:
                 _, faces = self.yunet.detect(img)
             if faces is None or len(faces) == 0:
                 return None
-            num_faces = len(faces)
-            row = max(faces, key=lambda r: r[2] * r[3])
+
+            def _rank(f):
+                x, y, w, h = f[:4]
+                area = float(w * h)
+                cx, cy = x + w / 2.0, y + h / 2.0
+                dist = np.hypot(cx - W / 2.0, cy - H / 2.0)
+                diag = np.hypot(W, H) + 1e-6
+                center_weight = 1.0 - 0.35 * (dist / diag)
+                # Penalize faces cut off right against bottom margin
+                edge_pen = 0.5 if (y + h) >= (H - 5) else 1.0
+                return area * float(f[14]) * center_weight * edge_pen
+
+            row = max(faces, key=_rank)
+            max_area = float(row[2] * row[3])
+            # Only count competing foreground faces (ignore distant background bystanders < 25% area)
+            significant_faces = [f for f in faces if float(f[2] * f[3]) >= 0.25 * max_area]
             box = _clip_box(row[0], row[1], row[2], row[3], W, H)
-            return Face(box, np.array(row, dtype=np.float32), float(row[14]), face_count=num_faces)
+            return Face(box, np.array(row, dtype=np.float32), float(row[14]), face_count=len(significant_faces))
         if self.haar is not None:
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             s = min(1.0, 320.0 / W)                      # Haar is slow on big frames, so search a small copy
