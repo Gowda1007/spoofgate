@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SpoofGate · 100% Local CPU Biometric Gate</title>
+  <title>SpoofGate · Biometric Access Terminal</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%2338bdf8'><path d='M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z'/></svg>">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -11,23 +12,26 @@
   <header class="top">
     <div class="brand">
       <div class="logo" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m8.5 12 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
+          <path d="m9 12 2 2 4-4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
       </div>
       <div>
         <h1>SpoofGate</h1>
-        <p class="sub">100% Local ONNX · Zero Cloud Biometric Verification</p>
+        <p class="sub">Biometric Access Terminal</p>
       </div>
     </div>
-    <div class="pills" id="pills">
-      <span class="pill" id="pill-engine"><i></i><b>Engine</b><span>checking…</span></span>
-      <span class="pill" id="pill-model"><i></i><b>PAD</b><span>…</span></span>
-      <span class="pill" id="pill-db"><i></i><b>Database</b><span>SQLite</span></span>
-      <span class="pill" id="pill-link"><i></i><b>Mode</b><span>Pure Local</span></span>
+    <div class="header-center">
+      <div class="system-status-badge">
+        <span class="live-dot" id="system-live-dot"></span>
+        <span id="terminal-status-text">Terminal Online · Kiosk 01</span>
+      </div>
     </div>
     <div class="header-actions">
       <button class="btn secondary small admin-toggle-btn" id="btn-open-admin" type="button">
-        <span class="btn-icon">🛡️</span>
-        <span>Admin Portal</span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>Admin Console</span>
       </button>
     </div>
   </header>
@@ -51,6 +55,15 @@
             <div class="cam-status-wrap">
               <span class="cam-status-dot" id="cam-status-dot"></span>
               <span class="muted small" id="cam-meta">Connecting camera…</span>
+            </div>
+          </div>
+
+          <!-- Stream Injection / Virtual Camera Banner -->
+          <div class="virtual-cam-banner" id="virtual-cam-banner" hidden style="background:rgba(255, 71, 87, 0.15); border:1px solid #ff4757; color:#ff6b81; padding:8px 12px; border-radius:8px; font-size:12px; margin-bottom:10px; display:flex; align-items:center; gap:8px;">
+            <span style="font-size:16px;">🛡️</span>
+            <div>
+              <strong>Stream Injection / Virtual Camera Detected:</strong>
+              <span id="virtual-cam-desc">OBS Virtual Camera active. Anti-spoofing presentation attack detection engaged.</span>
             </div>
           </div>
 
@@ -92,29 +105,20 @@
 
           <!-- Identity & Terminal Settings Row -->
           <div class="settings-row">
-            <div class="setting-group" style="flex: 1.2;">
-              <label for="claimed" class="cam-label">Claimed Badge / Mode:</label>
+            <div class="setting-group" style="flex: 1.4;">
+              <label for="claimed" class="cam-label">Authentication Mode:</label>
               <select id="claimed" class="select-input">
-                <option value="">⚡ 1:N Automatic Search (Walk-up)</option>
-                <option value="nithyananda">👤 Nithyananda Gowda H G (Admin)</option>
-                <option value="vishal">👤 Vishal Basapure (Faculty)</option>
-                <option value="chinmay">👤 Chinmay R Sharma (AI)</option>
-                <option value="abhilash">👤 Abhilash (Security)</option>
+                <option value="">⚡ 1:N Facial Recognition (Walk-Up)</option>
+                <option value="elon_musk">🛡️ 1:1 Claimed Identity (elon_musk)</option>
               </select>
             </div>
             <div class="setting-group">
-              <label for="zone" class="cam-label">Terminal Zone:</label>
+              <label for="zone" class="cam-label">Access Zone:</label>
               <select id="zone" class="select-input">
-                <option value="campus_gate">Main Campus Gate (24/7)</option>
-                <option value="lab_cse">AI Lab (CSE)</option>
-                <option value="server_room">Server Room</option>
+                <option value="campus_gate">Main Campus Gate</option>
+                <option value="lab_cse">AI Research Lab</option>
+                <option value="server_room">Server Vault</option>
               </select>
-            </div>
-            <div class="setting-group">
-              <label class="switch-small">
-                <input type="checkbox" id="offline-toggle">
-                <i></i><span>Offline</span>
-              </label>
             </div>
           </div>
 
@@ -139,20 +143,6 @@
             <p class="err small" id="step-err"></p>
           </div>
         </section>
-
-        <!-- Team Member Quick Verify & Test Panel -->
-        <div class="card celeb-test-card">
-          <div class="card-head">
-            <h3>Team Quick Verify (Demo Presets)</h3>
-            <span class="muted small">Instant Biometric Test</span>
-          </div>
-          <div class="preset-btn-row">
-            <button class="btn ghost small" id="btn-team-nithya" type="button">Nithyananda</button>
-            <button class="btn ghost small" id="btn-team-vishal" type="button">Vishal</button>
-            <button class="btn ghost small" id="btn-team-chinmay" type="button">Chinmay</button>
-            <button class="btn ghost small" id="btn-team-abhilash" type="button">Abhilash</button>
-          </div>
-        </div>
       </div>
 
       <!-- RIGHT PANE: Access Decision & Metrics Dashboard -->
@@ -220,18 +210,32 @@
           </div>
         </div>
 
-        <!-- In-RAM CPU Session Cache Card -->
-        <div class="card cache-panel">
+        <!-- Terminal Security & Policy Telemetry -->
+        <div class="card policy-status-card">
           <div class="card-head">
-            <div class="cache-head-left">
-              <span class="cache-icon">⚡</span>
-              <h3>In-RAM CPU Session Cache</h3>
+            <div class="policy-head-left">
+              <span class="policy-icon">🛡️</span>
+              <h3>Terminal Security &amp; Policy</h3>
             </div>
-            <span class="chip ok" id="cache-count-chip">4 Cached</span>
+            <span class="chip ok">Active Zero-Trust</span>
           </div>
-          <p class="muted small">Active authenticated templates in RAM ($Q_k$ cancelable projections) for instantaneous offline edge matching:</p>
-          <div class="cache-list" id="ram-cache-list">
-            <div class="cache-item-loading muted small">Loading cached sessions…</div>
+          <div class="policy-grid">
+            <div class="policy-item">
+              <span class="policy-label">Liveness PAD Engine</span>
+              <span class="policy-value">SpoofGateUnified CDC (θ=0.65)</span>
+            </div>
+            <div class="policy-item">
+              <span class="policy-label">Template Protection</span>
+              <span class="policy-value">Cancelable Orthogonal Q_k</span>
+            </div>
+            <div class="policy-item">
+              <span class="policy-label">Audit Engine</span>
+              <span class="policy-value">ACID SQLite (WAL Mode)</span>
+            </div>
+            <div class="policy-item">
+              <span class="policy-label">Access Enforcement</span>
+              <span class="policy-value">Strict Authorized Policy</span>
+            </div>
           </div>
         </div>
       </div>

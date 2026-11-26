@@ -117,7 +117,11 @@ async function api(path, { method = 'GET', body, timeout = 5000 } = {}) {
   } finally { clearTimeout(timer); }
 }
 
-// ------------------------------------------------------------------ camera
+// ------------------------------------------------------------------ camera & stream injection detection
+function isVirtualCameraDevice(label) {
+  return /obs|virtual|vmix|manycam|splitcam|fake|ndi|droidcam|ivcam|stream|directshow/i.test(label || '');
+}
+
 async function loadCameraDevices() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
   try {
@@ -131,10 +135,21 @@ async function loadCameraDevices() {
       sel.innerHTML = '<option value="">Default Camera</option>';
       return;
     }
+
+    // Sort to prioritize physical hardware cameras before virtual cameras (OBS, ManyCam, etc.)
+    videoDevices.sort((a, b) => {
+      const va = isVirtualCameraDevice(a.label);
+      const vb = isVirtualCameraDevice(b.label);
+      if (va && !vb) return 1;
+      if (!va && vb) return -1;
+      return 0;
+    });
+
     videoDevices.forEach((d, idx) => {
       const opt = document.createElement('option');
       opt.value = d.deviceId;
-      opt.textContent = d.label || `Camera ${idx + 1}`;
+      const virt = isVirtualCameraDevice(d.label);
+      opt.textContent = (d.label || `Camera ${idx + 1}`) + (virt ? ' ⚠️ [Virtual/OBS]' : ' ✅ [Hardware]');
       sel.appendChild(opt);
     });
     if (currentVal && [...sel.options].some((o) => o.value === currentVal)) {
@@ -154,8 +169,20 @@ async function startCamera(deviceId = null) {
   try {
     if (S.stream) S.stream.getTracks().forEach((t) => t.stop());
     let stream = null;
-    const videoConstraint = deviceId
-      ? { deviceId: { exact: deviceId } }
+
+    // If no specific device requested, attempt to find a physical camera if available
+    let chosenId = deviceId;
+    if (!chosenId && navigator.mediaDevices.enumerateDevices) {
+      try {
+        const devs = await navigator.mediaDevices.enumerateDevices();
+        const vdevs = devs.filter((d) => d.kind === 'videoinput');
+        const physical = vdevs.find((d) => !isVirtualCameraDevice(d.label));
+        if (physical && physical.deviceId) chosenId = physical.deviceId;
+      } catch (_) {}
+    }
+
+    const videoConstraint = chosenId
+      ? { deviceId: { exact: chosenId } }
       : { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' };
 
     try {
@@ -172,10 +199,28 @@ async function startCamera(deviceId = null) {
     v.srcObject = S.stream;
 
     const s = S.stream.getVideoTracks()[0];
+    const trackLabel = s?.label || '';
+    const isVirtualStream = isVirtualCameraDevice(trackLabel);
+    S.isVirtualCamera = isVirtualStream;
+    S.cameraLabel = trackLabel;
+
+    // Update Virtual Camera / Stream Injection Banner
+    const vBanner = $('virtual-cam-banner');
+    const vDesc = $('virtual-cam-desc');
+    if (vBanner && vDesc) {
+      if (isVirtualStream) {
+        vDesc.textContent = `${trackLabel} is active. Presentation attack detection (PAD) will evaluate the synthetic video stream for 2D replay artifacts.`;
+        vBanner.hidden = false;
+      } else {
+        vBanner.hidden = true;
+      }
+    }
+
     const onReady = () => {
-      $('cam-meta').textContent = `${v.videoWidth || 640}×${v.videoHeight || 480} · ${s?.label || 'camera'}`;
+      const virtTag = isVirtualStream ? ' ⚠️ [Virtual Cam]' : '';
+      $('cam-meta').textContent = `${v.videoWidth || 640}×${v.videoHeight || 480} · ${trackLabel || 'camera'}${virtTag}`;
       const dot = $('cam-status-dot');
-      if (dot) dot.className = 'cam-status-dot online';
+      if (dot) dot.className = isVirtualStream ? 'cam-status-dot warn' : 'cam-status-dot online';
       if (msg) msg.hidden = true;
       updateVerifyButton();
     };
@@ -196,11 +241,19 @@ async function startCamera(deviceId = null) {
     await loadCameraDevices();
     updateVerifyButton();
   } catch (e) {
-    const why = e.name === 'NotAllowedError' ? 'Permission denied. Click "Start Camera" or allow camera access in the browser.'
-      : e.name === 'NotFoundError' ? 'No camera found. Plug in a webcam, or use image upload.'
-        : e.name === 'NotReadableError' ? 'Camera is in use by another application. Close it and retry.'
-          : e.message;
-    camError('Camera Access Required', why);
+    let title = 'Camera Access Required';
+    let why = e.message;
+    if (e.name === 'NotAllowedError') {
+      title = 'Camera Permission Blocked';
+      why = '1) Click the padlock / sliders icon in the URL bar (left of http://localhost:8000) and set Camera to "Allow".\n2) In Windows Settings > Privacy & security > Camera, ensure "Let desktop apps access your camera" is ON.\n3) Close OBS or other video apps holding hardware locks, then click "Start Camera" below.';
+    } else if (e.name === 'NotFoundError') {
+      title = 'No Webcam Detected';
+      why = 'No video capture device found. If using an external USB webcam, please reconnect it, or use the "Upload Image" fallback below.';
+    } else if (e.name === 'NotReadableError') {
+      title = 'Camera In Use / Hardware Locked';
+      why = 'Your physical webcam is currently held by another application (e.g. OBS Studio, Teams, Zoom, or another open browser tab). Close OBS Studio or switch video devices in the dropdown above.';
+    }
+    camError(title, why);
   }
 }
 
@@ -294,12 +347,19 @@ function setPill(id, cls, text) {
 
 function renderStatus() {
   const h = S.health || {};
-  if (S.engineUp === false) setPill('pill-engine', 'bad', 'unreachable · fail closed');
-  else if (S.engineUp) setPill('pill-engine', h.detector && /yunet/i.test(h.detector) ? 'ok' : 'warn', `online · ${h.detector || '?'}`);
-  if (S.engineUp) {
-    setPill('pill-model', h.liveness_trained ? 'ok' : 'warn', h.liveness_trained ? 'trained' : 'NOT trained');
+  const statusText = $('terminal-status-text');
+  const liveDot = $('system-live-dot');
+
+  if (S.engineUp === false) {
+    if (statusText) statusText.textContent = 'Terminal Offline · Engine Unreachable';
+    if (liveDot) liveDot.className = 'live-dot bad';
+  } else if (S.offline) {
+    if (statusText) statusText.textContent = 'Terminal Edge Mode · Offline Cache';
+    if (liveDot) liveDot.className = 'live-dot warn';
+  } else if (S.engineUp) {
+    if (statusText) statusText.textContent = `Terminal Online · Kiosk 01 (${h.detector || 'YuNet'})`;
+    if (liveDot) liveDot.className = 'live-dot';
   }
-  setPill('pill-link', S.offline ? 'warn' : 'ok', S.offline ? 'OFFLINE · safe mode' : 'online');
 
   // Admin health panel
   const kv = $('health-kv');
@@ -327,29 +387,6 @@ function renderStatus() {
 
   setMarkers();
   updateVerifyButton();
-
-  // Render In-RAM Session Cache list
-  const cacheList = $('ram-cache-list');
-  const cacheChip = $('cache-count-chip');
-  if (cacheList && h.recent_logins) {
-    if (cacheChip) cacheChip.textContent = `${h.recent_logins.length} Active in RAM`;
-    if (h.recent_logins.length === 0) {
-      cacheList.innerHTML = '<div class="muted small" style="padding: 8px;">No active sessions in RAM.</div>';
-    } else {
-      cacheList.innerHTML = h.recent_logins.slice(0, 5).map(u => `
-        <div class="cache-item">
-          <div class="cache-item-info">
-            <span class="cache-item-name">${esc(u.name || u.user_id)}</span>
-            <span class="cache-item-role">${esc(u.role || 'Subject')} · ${esc(u.allowed_zones || 'campus_gate')}</span>
-          </div>
-          <div class="cache-item-meta">
-            <span class="cache-status-tag">FHE Q_k</span>
-            <span>${u.last_login_ago_s < 60 ? 'just now' : Math.round(u.last_login_ago_s / 60) + 'm ago'}</span>
-          </div>
-        </div>
-      `).join('');
-    }
-  }
 }
 
 function updateVerifyButton() {
@@ -419,7 +456,7 @@ async function verify({ reuseSession = false } = {}) {
     const r = await api('/api/verify', {
       method: 'POST', timeout: VERIFY_TIMEOUT_MS,
       body: {
-        frames: cap.frames, session_id: S.session, scenario_label: $('label')?.value || null,
+        frames: cap.frames, session_id: S.session, scenario_label: $('label')?.value || (S.isVirtualCamera ? 'stream_injection_test' : null),
         claimed_id: $('claimed')?.value?.trim() || null, device_id: KIOSK_ID,
         capture_ms: Math.round(cap.captureMs), context: ctx,
       },
@@ -902,6 +939,7 @@ async function loadModelComparison() {
   } catch (err) {
     console.error('Failed to load model comparison:', err);
   }
+}
 
 async function loadAdminStats() {
   try {
@@ -1507,12 +1545,6 @@ function init() {
   $('btn-sample-genuine')?.addEventListener('click', () => injectSample('genuine', 'genuine', 'Live Genuine Person'));
   $('btn-sample-screen')?.addEventListener('click', () => injectSample('screen', 'screen_photo', 'Screen Replay Attack'));
   $('btn-sample-print')?.addEventListener('click', () => injectSample('print', 'print', 'Printed Photo Attack'));
-
-  // Team Member Evaluation Presets
-  $('btn-team-nithya')?.addEventListener('click', () => injectSample('team_nithyananda', 'team_nithya', 'Nithyananda (Administrator)'));
-  $('btn-team-vishal')?.addEventListener('click', () => injectSample('team_vishal', 'team_vishal', 'Vishal Basapure (Faculty)'));
-  $('btn-team-chinmay')?.addEventListener('click', () => injectSample('team_chinmay', 'team_chinmay', 'Chinmay R Sharma (AI)'));
-  $('btn-team-abhilash')?.addEventListener('click', () => injectSample('team_abhilash', 'team_abhilash', 'Abhilash (Security)'));
 
   // Offline toggle
   $('offline-toggle')?.addEventListener('change', (e) => setOffline(e.target.checked));
